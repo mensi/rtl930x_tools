@@ -1,0 +1,59 @@
+# Firmware Reverse-Engineering Workspace
+
+Target firmware image: `{{FIRMWARE_NAME}}` ({{FIRMWARE_SIZE}}, {{TARGET_ARCH}}, SoC family: `{{CHIP_FAMILY}}`).
+
+## Board Identity
+{{BOARD_IDENTITY}}
+
+## Directory Layout
+- `{{FIRMWARE_NAME}}` — Raw flash dump
+- `extracted/board_info.md` — Separately attributed env partitions, board/version/config metadata, and matched HWP profile (if present)
+- `extracted/chip_family.txt` — Detected Realtek SoC family (`maple` / `cypress` / `longan` / `mango` / `unknown`)
+- `extracted/inventory.md` — Full inventory (kernel header, MTD partitions, JFFS2/SquashFS, nested archives, boot scripts, all ELFs sorted by size)
+- `extracted/vmlinux.bin` — Decompressed raw Linux kernel (`load={{KERNEL_LOAD}}`, `entry={{KERNEL_ENTRY}}`, if extracted)
+- `extracted/partitions/` — Split MTD partitions ({{PARTITION_LIST}}) and `partition_table.txt`
+- `extracted/rootfs/` — Unpacked initramfs (if embedded in kernel)
+- `extracted/jffs2/` — Extracted JFFS2 partitions ({{JFFS2_LIST}})
+- `extracted/squashfs/` — Extracted SquashFS partitions (if present)
+- `extracted/apps/` — Unpacked nested archives (if nested archives exist: {{APPS_LIST}})
+- `extracted/hwp_profiles.c` — Hardware profiles parsed from switch core kernel module (if present)
+{{ARTIFACT_DIRS}}
+- `scripts/fw_query.py` — Unified fast, zero-JVM batch query CLI
+- `tools/` — Generic helper scripts (`extract_kernel.py`, `kernel_partitions.py`, `parse_hwp.py`)
+
+## Boot Scripts Discovered
+{{BOOT_SCRIPTS}}
+
+## Fast Batch-First Workflow (`scripts/fw_query.py`)
+Run commands from the workspace root (`cd <workspace>`) or pass `--workspace <path>`.
+Always prefer **one batched `fw_query.py` call** over separate grep/read loops or dumping raw `.txt` files:
+
+```bash
+# 1. Search symbols, function indexes, and strings across ALL indexed binaries + raw blobs
+uv run scripts/fw_query.py search "<regex>" [--programs prog1 prog2] [--limit 40]
+{{PRIMARY_COMMANDS}}
+# Callers/references (uses Ghidra xrefs.tsv in full mode, or fast ELF/reloc/code scan in fast mode)
+uv run scripts/fw_query.py xrefs <elf_or_prog> <sym_or_0xaddr> [--direction to|from|both]
+
+# Decode 32-bit pointer/jump tables (endian-aware; resolves ET_EXEC VAs and .ko .rel.* relocations)
+uv run scripts/fw_query.py table <elf> <sym_or_0xaddr> [--section .rodata] [--indices 50,51,52 | --count N]
+
+# Inspect initialized globals / .data / .rodata (hex + u32 + ASCII; handles ET_EXEC & .ko)
+uv run scripts/fw_query.py data <elf_basename_or_path> sym1 sym2 [--bytes N]
+
+# Verify C struct offsets, typedefs, or reverse-lookup DWARF enum names / integer values
+uv run scripts/fw_query.py dwarf <elf_basename_or_path> [<type_or_enum_regex>] [--values 192,193,1274]
+
+# Compact call-site summary first (--calls), then targeted batched disassembly (arch-aware)
+uv run scripts/fw_query.py disasm <elf_basename_or_path> func1 func2 --calls
+uv run scripts/fw_query.py disasm <elf_basename_or_path> func1 func2 [--size N] [--lines]
+```
+{{REF_SDK_SECTION}}
+## Tips & Gotchas
+- **Start with `extracted/board_info.md`**: Confirm which partition holds board-identity env vars (never merge env partitions' `strings`), check board metadata files, and locate the active HWP profile (if present) before opening binaries.
+- **Never guess struct field offsets or SDK enum numbers**: Use `fw_query.py dwarf` (including `--values`) — vendor `.ko` modules often contain full DWARF debug info.
+- **Verify `.data` initializers**: Decompiled C may omit static `.data` values — confirm with `fw_query.py data`.
+- **Ad-hoc Python scripts**: Use `uv run --with pyelftools python3 -c ...` (not bare `python3`, which may lack `pyelftools`).
+- **Avoid stray dumps**: Use `fw_query.py disasm --calls` or `table` instead of writing large `.txt` dumps into the workspace root.
+- **On MIPS targets**: Remember branch delay slots (the instruction *after* `j`/`jal`/`jalr`/`beq`/`bne` executes before the jump takes effect) and `lui`+`addiu` sign-extension.
+- **Relocatable `.ko` files**: Use `fw_query.py disasm` / `table` or `<arch>-objdump -dr` so relocations resolve inline. If using `radare2`/`r2ghidra` (`pdg`) on `.ko` files, verify calls against `disasm`.
