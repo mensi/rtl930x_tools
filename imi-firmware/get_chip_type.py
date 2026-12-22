@@ -11,10 +11,12 @@ register (0xbb000004), and decodes the chip ID, revision, and chip type
 using the same logic as the Realtek SDK's _drv_swcore_cid9300_get().
 """
 
-import serial
-import sys
-import time
 import argparse
+import sys
+
+import serial
+
+from uboot_common import DEFAULT_BAUD, DEFAULT_PORT, read_reg, send_break, sync_prompt
 
 # Configuration
 MODEL_NAME_INFO_ADDR = 0xbb000004
@@ -68,73 +70,6 @@ LATEST_REV_FORMAL = 1
 LATEST_REV_ES = 3
 
 
-def wait_for_string(ser, target, timeout=10):
-    buffer = ""
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        if ser.in_waiting:
-            chunk = ser.read(ser.in_waiting).decode('ascii', errors='ignore')
-            sys.stdout.write(chunk)
-            sys.stdout.flush()
-            buffer += chunk
-            if target in buffer:
-                return True
-        time.sleep(0.01)
-    return False
-
-
-def send_break(ser):
-    print("[-] Power on the switch now...")
-    if not wait_for_string(ser, "No ethernet found.", timeout=30):
-        print("\n[!] Failed to see 'No ethernet found.' message.")
-        return False
-
-    print("\n[-] Sending interrupt sequence...")
-    start_interrupt = time.time()
-    while time.time() - start_interrupt < 5:
-        ser.write(b'\x03zh')
-        time.sleep(0.05)
-        if ser.in_waiting:
-            out = ser.read(ser.in_waiting).decode('ascii', errors='ignore')
-            sys.stdout.write(out)
-            sys.stdout.flush()
-            if '#' in out or 'RTKX' in out or 'RTL9300' in out:
-                print("\n[+] Entered U-Boot prompt.")
-                return True
-
-    ser.write(b'\n')
-    if wait_for_string(ser, "#", timeout=2):
-        print("\n[+] Entered U-Boot prompt.")
-        return True
-    return False
-
-
-def read_reg(ser, addr):
-    ser.reset_input_buffer()
-    ser.write(f'md.l {addr:#x} 1\n'.encode('ascii'))
-
-    prefix = f'{addr & 0xffffffff:08x}: '
-    buffer = ""
-    start_time = time.time()
-    while time.time() - start_time < 2:
-        if ser.in_waiting:
-            chunk = ser.read(ser.in_waiting).decode('ascii', errors='ignore')
-            buffer += chunk
-            if "#" in buffer:
-                break
-        time.sleep(0.01)
-
-    for line in buffer.splitlines():
-        if prefix in line:
-            parts = line.split(prefix)[1].strip().split()
-            if parts:
-                try:
-                    return int(parts[0], 16)
-                except ValueError:
-                    pass
-    return None
-
-
 def decode_chip_id(reg_val):
     """Decode MODEL_NAME_INFO register using SDK logic from chip_probe.c."""
     model_info = reg_val & 0xFFFFFFC0
@@ -176,8 +111,13 @@ def decode_chip_id(reg_val):
 
 def main():
     parser = argparse.ArgumentParser(description='Read RTL9300 chip type via U-Boot serial console.')
-    parser.add_argument('port', nargs='?', default='/dev/ttyUSB0', help='Serial port (default: /dev/ttyUSB0)')
-    parser.add_argument('--baud', '-b', type=int, default=38400, help='Baud rate (default: 38400)')
+    parser.add_argument('port', nargs='?', default=DEFAULT_PORT, help=f'Serial port (default: {DEFAULT_PORT})')
+    parser.add_argument('--baud', '-b', type=int, default=DEFAULT_BAUD, help=f'Baud rate (default: {DEFAULT_BAUD})')
+    parser.add_argument(
+        '--no-break',
+        action='store_true',
+        help='Skip waiting for boot / unlock sequence (already at U-Boot prompt)',
+    )
     args = parser.parse_args()
 
     try:
@@ -186,19 +126,21 @@ def main():
         print(f"[!] Error opening port: {e}")
         return 1
 
-    if not send_break(ser):
-        print("[!] Failed to enter U-Boot.")
+    try:
+        if args.no_break:
+            if not sync_prompt(ser, timeout=2, settle=0.1):
+                print("[!] Failed to sync with U-Boot prompt.")
+                return 1
+        else:
+            if not send_break(ser):
+                print("[!] Failed to enter U-Boot.")
+                return 1
+            sync_prompt(ser, timeout=2, settle=0.3)
+
+        print(f"\n[-] Reading MODEL_NAME_INFO at {MODEL_NAME_INFO_ADDR:#010x}...")
+        reg_val = read_reg(ser, MODEL_NAME_INFO_ADDR)
+    finally:
         ser.close()
-        return 1
-
-    time.sleep(0.3)
-    ser.reset_input_buffer()
-    ser.write(b'\n')
-    wait_for_string(ser, "#", timeout=2)
-
-    print(f"\n[-] Reading MODEL_NAME_INFO at {MODEL_NAME_INFO_ADDR:#010x}...")
-    reg_val = read_reg(ser, MODEL_NAME_INFO_ADDR)
-    ser.close()
 
     if reg_val is None:
         print("[!] Failed to read register.")

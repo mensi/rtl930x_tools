@@ -11,6 +11,17 @@ does not have this, you likely need to adapt the scripts slightly.
 Connects over serial, unlocks U-Boot and then reads the chip identification register to determine the exact chip
 revision used.
 
+## `get_watchdog_type.py`
+
+Connects over serial, unlocks U-Boot, disables the internal SoC watchdog, and probes the external MCU watchdog over
+GPIO bit-banged I2C to identify whether the device uses the `0x6f` (`0xde`, ID reg `0xfd`) or `0x6e` (`0xdc`, ID reg
+`0x66`) flavor, reads its capability register, and optionally disables it (`--disable`).
+
+## `uboot_common.py`
+
+Shared U-Boot serial console and GPIO bit-banged I2C/watchdog helper module used by `get_chip_type.py`,
+`get_watchdog_type.py`, and `uboot_boot.py`.
+
 ## `run_interactive.py`
 
 Uses serial and TFTP to provide a primitive root shell on the vendor firmware via repeated patch.tar.gz execution
