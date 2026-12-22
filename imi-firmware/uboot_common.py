@@ -41,7 +41,10 @@ WATCHDOG_FLAVORS: tuple[dict, ...] = (
 WATCHDOG_UNLOCK_REG = 0x09
 WATCHDOG_UNLOCK_VAL = 0x4F
 WATCHDOG_CTRL_REG = 0x0A
+WATCHDOG_ARM_VAL = 0x4F
 WATCHDOG_DISABLE_VAL = 0x3F
+WATCHDOG_KEEPALIVE_REG = 0x0B
+WATCHDOG_KEEPALIVE_VAL = 0xEE
 
 
 def wait_for_string(ser, target: str, timeout: float = 10, echo: bool = True) -> bool:
@@ -402,3 +405,101 @@ def disable_mcu_watchdog(
 
     sync_prompt(ser, timeout=1, settle=0.0)
     return flavor
+
+
+def arm_mcu_watchdog(
+    ser,
+    scl_pin: int = 3,
+    sda_pin: int = 4,
+    retries: int = 3,
+    verbose: bool = False,
+    flavor: dict | None = None,
+    i2c: UBootI2C | None = None,
+    send_keepalive: bool = True,
+) -> dict | None:
+    print("[-] Attempting to arm MCU watchdog via manual bit-banging...")
+    if flavor is None:
+        results, i2c = probe_mcu_watchdog(
+            ser,
+            scl_pin=scl_pin,
+            sda_pin=sda_pin,
+            retries=retries,
+            probe_all=False,
+            read_caps=False,
+            verbose=verbose,
+            i2c=i2c,
+        )
+        flavor = next((r["flavor"] for r in results if r["matched"]), None)
+    elif i2c is None:
+        i2c = UBootI2C(ser, scl_pin=scl_pin, sda_pin=sda_pin, verbose=verbose)
+        initial_dir, initial_dat = i2c.init_bus()
+        print(f"[+] Initial GPIO DIR: {initial_dir:#010x}, DAT: {initial_dat:#010x}")
+
+    if flavor is None:
+        print("[!] MCU watchdog not found, skipping arm.")
+        return None
+
+    print(f"[+] Found MCU watchdog flavor {flavor['name']} (8-bit {flavor['addr_8bit']:#x})")
+    print(f"[-] Arming MCU watchdog at {flavor['addr_8bit']:#x}...")
+    unlock_acked = i2c.write_reg(flavor["addr_8bit"], WATCHDOG_UNLOCK_REG, WATCHDOG_UNLOCK_VAL)
+    arm_acked = i2c.write_reg(flavor["addr_8bit"], WATCHDOG_CTRL_REG, WATCHDOG_ARM_VAL)
+    t_arm = time.monotonic()
+
+    keepalive_acked: bool | None = None
+    t_keepalive = t_arm
+    if send_keepalive:
+        keepalive_acked = i2c.write_reg(
+            flavor["addr_8bit"], WATCHDOG_KEEPALIVE_REG, WATCHDOG_KEEPALIVE_VAL
+        )
+        t_keepalive = time.monotonic()
+
+    return {
+        "flavor": flavor,
+        "unlock_acked": unlock_acked,
+        "arm_acked": arm_acked,
+        "keepalive_acked": keepalive_acked,
+        "t_arm": t_arm,
+        "t_keepalive": t_keepalive,
+    }
+
+
+def measure_watchdog_reset(
+    ser,
+    t_ref: float,
+    timeout: float = 300.0,
+    t_arm: float | None = None,
+    echo: bool = True,
+) -> dict:
+    time.sleep(0.05)
+    ser.reset_input_buffer()
+
+    buffer = ""
+    first_byte_at: float | None = None
+    uboot_at: float | None = None
+
+    while (time.monotonic() - t_ref) < timeout:
+        if ser.in_waiting:
+            chunk = ser.read(ser.in_waiting).decode("ascii", errors="ignore")
+            if echo:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+            if first_byte_at is None and chunk.strip():
+                first_byte_at = time.monotonic()
+            buffer += chunk
+            if "U-Boot" in buffer:
+                uboot_at = time.monotonic()
+                break
+        else:
+            time.sleep(0.01)
+
+    return {
+        "reset_detected": uboot_at is not None,
+        "elapsed_first_byte": (first_byte_at - t_ref) if first_byte_at is not None else None,
+        "elapsed_uboot": (uboot_at - t_ref) if uboot_at is not None else None,
+        "elapsed_first_byte_from_arm": (
+            (first_byte_at - t_arm) if (first_byte_at is not None and t_arm is not None) else None
+        ),
+        "elapsed_uboot_from_arm": (
+            (uboot_at - t_arm) if (uboot_at is not None and t_arm is not None) else None
+        ),
+    }

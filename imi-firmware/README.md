@@ -15,7 +15,8 @@ revision used.
 
 Connects over serial, unlocks U-Boot, disables the internal SoC watchdog, and probes the external MCU watchdog over
 GPIO bit-banged I2C to identify whether the device uses the `0x6f` (`0xde`, ID reg `0xfd`) or `0x6e` (`0xdc`, ID reg
-`0x66`) flavor, reads its capability register, and optionally disables it (`--disable`).
+`0x66`) flavor, reads its capability register, and optionally disables it (`--disable`) or arms it and measures the
+time until the board resets back into U-Boot (`--test`).
 
 ## `uboot_common.py`
 

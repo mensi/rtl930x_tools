@@ -16,14 +16,23 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 import serial
 
 from uboot_common import (
     DEFAULT_BAUD,
     DEFAULT_PORT,
+    WATCHDOG_ARM_VAL,
+    WATCHDOG_CTRL_REG,
+    WATCHDOG_KEEPALIVE_REG,
+    WATCHDOG_KEEPALIVE_VAL,
+    WATCHDOG_UNLOCK_REG,
+    WATCHDOG_UNLOCK_VAL,
+    arm_mcu_watchdog,
     disable_mcu_watchdog,
     disable_soc_watchdog,
+    measure_watchdog_reset,
     probe_mcu_watchdog,
     send_break,
     sync_prompt,
@@ -40,7 +49,19 @@ def main() -> int:
     parser.add_argument("--sda-pin", type=int, default=4, help="RTL930x Port A GPIO pin for I2C SDA (default: 4)")
     parser.add_argument("--retries", type=int, default=3, help="Probe attempts per watchdog address (default: 3)")
     parser.add_argument("--probe-all", action="store_true", help="Probe both 0x6f and 0x6e even after a match")
-    parser.add_argument("--disable", action="store_true", help="Disable the detected MCU watchdog after probing")
+    action_group = parser.add_mutually_exclusive_group()
+    action_group.add_argument("--disable", action="store_true", help="Disable the detected MCU watchdog after probing")
+    action_group.add_argument(
+        "--test",
+        action="store_true",
+        help="Arm the detected MCU watchdog (plus initial keepalive) and measure time until U-Boot appears again",
+    )
+    parser.add_argument(
+        "--test-timeout",
+        type=float,
+        default=300.0,
+        help="Max seconds to wait for a watchdog reset in --test mode (default: 300)",
+    )
     parser.add_argument(
         "--no-break",
         action="store_true",
@@ -133,6 +154,87 @@ def main() -> int:
                 if disabled is None:
                     print("[!] Failed to disable MCU watchdog.")
                     return 1
+            elif args.test:
+                arm_info = arm_mcu_watchdog(
+                    ser,
+                    scl_pin=args.scl_pin,
+                    sda_pin=args.sda_pin,
+                    retries=args.retries,
+                    verbose=args.verbose,
+                    flavor=fl,
+                    i2c=i2c,
+                    send_keepalive=True,
+                )
+                if arm_info is None:
+                    print("[!] Failed to arm MCU watchdog.")
+                    return 1
+
+                def _ack_str(val: bool | None) -> str:
+                    if val is None:
+                        return "skipped"
+                    return "ACK" if val else "NACK"
+
+                unlock_status = _ack_str(arm_info["unlock_acked"])
+                arm_status = _ack_str(arm_info["arm_acked"])
+                keepalive_status = _ack_str(arm_info["keepalive_acked"])
+                print(
+                    f"[-] Writes: unlock ({WATCHDOG_UNLOCK_REG:#04x}={WATCHDOG_UNLOCK_VAL:#04x})={unlock_status}, "
+                    f"arm ({WATCHDOG_CTRL_REG:#04x}={WATCHDOG_ARM_VAL:#04x})={arm_status}, "
+                    f"keepalive ({WATCHDOG_KEEPALIVE_REG:#04x}={WATCHDOG_KEEPALIVE_VAL:#04x})={keepalive_status}"
+                )
+                print(
+                    f"[-] Waiting up to {args.test_timeout:.0f}s for watchdog reset into U-Boot (Ctrl+C to abort)..."
+                )
+                t_ref = arm_info["t_keepalive"]
+                t_arm = arm_info["t_arm"]
+                try:
+                    result = measure_watchdog_reset(
+                        ser,
+                        t_ref=t_ref,
+                        timeout=args.test_timeout,
+                        t_arm=t_arm,
+                        echo=True,
+                    )
+                except KeyboardInterrupt:
+                    elapsed = time.monotonic() - t_ref
+                    elapsed_from_arm = time.monotonic() - t_arm
+                    print(
+                        f"\n[!] Aborted after {elapsed:.2f}s from keepalive ({elapsed_from_arm:.2f}s from arm)."
+                    )
+                    return 130
+
+                print(f"\n{'=' * 56}")
+                print("MCU Watchdog Reset Test Summary")
+                print(f"{'=' * 56}")
+                print(f"  Flavor:          {fl['name']} (7-bit {fl['addr_7bit']:#04x} / 8-bit {fl['addr_8bit']:#04x})")
+                print(f"  Unlock Write:    {WATCHDOG_UNLOCK_REG:#04x}={WATCHDOG_UNLOCK_VAL:#04x} [{unlock_status}]")
+                print(f"  Arm Write:       {WATCHDOG_CTRL_REG:#04x}={WATCHDOG_ARM_VAL:#04x} [{arm_status}]")
+                print(
+                    f"  Keepalive Write: {WATCHDOG_KEEPALIVE_REG:#04x}={WATCHDOG_KEEPALIVE_VAL:#04x} [{keepalive_status}]"
+                )
+                print(f"{'-' * 56}")
+                if result["reset_detected"]:
+                    first_ka = (
+                        f"{result['elapsed_first_byte']:.2f}s"
+                        if result["elapsed_first_byte"] is not None
+                        else "n/a"
+                    )
+                    first_arm = (
+                        f"{result['elapsed_first_byte_from_arm']:.2f}s"
+                        if result["elapsed_first_byte_from_arm"] is not None
+                        else "n/a"
+                    )
+                    print(f"  Reset Detected:  YES")
+                    print(f"  From Keepalive:  first output {first_ka}, U-Boot banner {result['elapsed_uboot']:.2f}s")
+                    print(
+                        f"  From Arm:        first output {first_arm}, U-Boot banner {result['elapsed_uboot_from_arm']:.2f}s"
+                    )
+                    print(f"{'=' * 56}")
+                    return 0
+
+                print(f"  Reset Detected:  NO (timed out after {args.test_timeout:.0f}s)")
+                print(f"{'=' * 56}")
+                return 1
             return 0
 
         print("  Detected Flavor: NONE")
